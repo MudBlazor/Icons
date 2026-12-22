@@ -4,28 +4,45 @@ on:
   schedule:
     - cron: '0 3 1 */3 *'
   workflow_dispatch:
+    inputs:
+      version:
+        description: Optional SemVer release version when the PR merges (blank = next patch)
+        required: false
+        type: string
+  pull_request:
+    branches:
+      - master
+    types:
+      - closed
 
 permissions: {}
-
-concurrency:
-  group: update-material-symbols
-  cancel-in-progress: false
 
 env:
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
 jobs:
-  update:
-    name: update
-    if: github.ref == 'refs/heads/master'
+  propose:
+    name: propose
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: update-material-symbols-propose
+      cancel-in-progress: false
     permissions:
       contents: write
-    outputs:
-      tag: ${{ steps.next_tag.outputs.tag || steps.reconcile.outputs.tag }}
-      removed: ${{ steps.removed.outputs.names || steps.reconcile.outputs.removed }}
+      pull-requests: write
     steps:
+      - name: Validate optional release version
+        if: inputs.version != ''
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          if [[ ! "${REQUESTED_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Requested version '${REQUESTED_VERSION}' is not a valid SemVer value."
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -42,127 +59,170 @@ jobs:
         run: dotnet restore src/GoogleMaterialDesignIconsGenerator/GoogleMaterialDesignIconsGenerator.csproj
       - name: Generate Material Symbols
         run: dotnet run --project src/GoogleMaterialDesignIconsGenerator/GoogleMaterialDesignIconsGenerator.csproj --configuration Release --no-restore -- materialsymbols
-      - name: Check Material Symbols font changes
-        id: changes
-        run: |
-          if git diff --quiet -- src/MudBlazor.FontIcons.MaterialSymbols/wwwroot/font/; then
-            echo "has_font_changes=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_font_changes=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: List removed icons
-        if: steps.changes.outputs.has_font_changes == 'true'
-        id: removed
+      - name: Open update PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
+          git add src/MudBlazor.FontIcons.MaterialSymbols/
+          if git diff --cached --quiet; then
+            echo "Material Symbols are already up to date."
+            exit 0
+          fi
+
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            git fetch --force --tags
+            if git show-ref --tags --verify --quiet "refs/tags/${REQUESTED_VERSION}"; then
+              echo "Tag '${REQUESTED_VERSION}' already exists."
+              exit 1
+            fi
+          fi
+
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --base master --state open --limit 100 --json url,headRefName --jq '.[] | select(.headRefName | startswith("automation/material-symbols-")) | .url' | head -n1)"
+          if [[ -n "$existing" ]]; then
+            echo "An update PR is already open at ${existing}"
+            exit 0
+          fi
+
           names() { { grep -oE 'public const string [A-Za-z0-9_]+' || true; } | sed 's/public const string //' | sort -u; }
           dir=src/MudBlazor.FontIcons.MaterialSymbols
+          added_count="$(for f in Outlined Rounded Sharp; do
+            comm -13 <(git show "HEAD:${dir}/${f}.cs" | names) <(names < "${dir}/${f}.cs")
+          done | sort -u | wc -l | tr -d ' ')"
           removed="$(for f in Outlined Rounded Sharp; do
             comm -23 <(git show "HEAD:${dir}/${f}.cs" | names) <(names < "${dir}/${f}.cs")
           done | sort -u | paste -sd ' ')"
+
           if [[ -n "$removed" ]]; then
             echo "::warning::Google removed icons: ${removed}"
           fi
-          echo "names=${removed}" >> "$GITHUB_OUTPUT"
-      - name: Verify format, tests, and pack
-        if: steps.changes.outputs.has_font_changes == 'true'
-        run: |
-          dotnet restore MudBlazor.IconPack.slnx
-          dotnet format whitespace MudBlazor.IconPack.slnx --no-restore --verify-no-changes
-          dotnet format style MudBlazor.IconPack.slnx --no-restore --verify-no-changes
-          dotnet test test/MudBlazor.FontIcons.Tests/MudBlazor.FontIcons.Tests.csproj --configuration Release --no-restore
-          dotnet pack src/MudBlazor.FontIcons.MaterialIcons/MudBlazor.FontIcons.MaterialIcons.csproj --configuration Release --no-restore --output "${RUNNER_TEMP}/packages"
-          dotnet pack src/MudBlazor.FontIcons.MaterialSymbols/MudBlazor.FontIcons.MaterialSymbols.csproj --configuration Release --no-restore --output "${RUNNER_TEMP}/packages"
-      - name: Commit Material Symbols update
-        if: steps.changes.outputs.has_font_changes == 'true'
-        run: |
+
+          branch="automation/material-symbols-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src/MudBlazor.FontIcons.MaterialSymbols/
           git commit -m "chore: update material symbols"
-      - name: Create next patch tag
-        if: steps.changes.outputs.has_font_changes == 'true'
-        id: next_tag
-        shell: bash
-        run: |
-          git fetch --force --tags
+          git push origin "HEAD:refs/heads/${branch}"
 
-          latest_tag="$({ git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$' || true; } | sort -V | tail -n1)"
-          if [[ -z "$latest_tag" ]]; then
-            major=0
-            minor=0
-            patch=0
+          version_marker="${REQUESTED_VERSION:-auto}"
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            version_text="\`${REQUESTED_VERSION}\`"
           else
-            core_version="${latest_tag%%-*}"
-            IFS='.' read -r major minor patch <<< "$core_version"
+            version_text="the next patch version"
           fi
 
-          next_patch=$((patch + 1))
-          next_tag="${major}.${minor}.${next_patch}"
-          while git show-ref --tags --verify --quiet "refs/tags/${next_tag}"; do
-            next_patch=$((next_patch + 1))
-            next_tag="${major}.${minor}.${next_patch}"
-          done
+          body="Updates Material Symbols fonts and constants from Google."
+          body+=$'\n\n'"- Added icon constants: ${added_count}"
+          if [[ -n "$removed" ]]; then
+            body+=$'\n'"- **Removed icon constants:** ${removed}"
+          else
+            body+=$'\n'"- Removed icon constants: none"
+          fi
+          body+=$'\n'"- Release version on merge: ${version_text}"
+          body+=$'\n\n'"Approve workflows to run if GitHub prompts, review the generated diff, then merge to tag, publish, and create the GitHub release."
+          body+=$'\n\n'"<!-- release-version: ${version_marker} -->"
 
-          git tag "$next_tag"
-          echo "tag=$next_tag" >> "$GITHUB_OUTPUT"
-      - name: Push commit and tag
-        if: steps.changes.outputs.has_font_changes == 'true'
+          gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$branch" \
+            --title "Update Material Symbols" \
+            --body "$body"
+
+  tag:
+    name: tag
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'automation/material-symbols-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: update-material-symbols-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      removed: ${{ steps.tag.outputs.removed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - name: Tag merged update
+        id: tag
         env:
-          TAG: ${{ steps.next_tag.outputs.tag }}
-        # Atomic and non-forced: if master moved during the run, nothing is pushed.
-        run: git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${TAG}"
-      - name: Check for unpublished automated tag
-        if: steps.changes.outputs.has_font_changes != 'true'
-        id: reconcile
-        env:
-          GH_TOKEN: ${{ github.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
         shell: bash
         run: |
           git fetch --force --tags
-          latest_tag="$({ git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1)"
-          if [[ -z "$latest_tag" ]]; then
-            echo "No changes in src/MudBlazor.FontIcons.MaterialSymbols/wwwroot/font/."
-            exit 0
+
+          existing_tag="$({ git tag --points-at HEAD | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || true; } | sort -V | tail -n1)"
+          if [[ -n "$existing_tag" ]]; then
+            version="$existing_tag"
+            echo "Reusing existing tag ${version} on HEAD."
+          else
+            requested="$(printf '%s\n' "$PR_BODY" | tr -d '\r' | sed -nE 's/.*<!-- release-version: ([0-9A-Za-z.+-]+) -->.*/\1/p' | tail -n1)"
+            if [[ -n "$requested" && "$requested" != "auto" ]]; then
+              if [[ ! "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "Requested release version '${requested}' is not a valid SemVer value."
+                exit 1
+              fi
+              if git show-ref --tags --verify --quiet "refs/tags/${requested}"; then
+                echo "Tag '${requested}' already exists on another commit."
+                exit 1
+              fi
+              version="$requested"
+            else
+              latest="$({ git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1)"
+              if [[ -z "$latest" ]]; then
+                major=0
+                minor=0
+                patch=0
+              else
+                IFS='.' read -r major minor patch <<< "$latest"
+              fi
+              next_patch=$((patch + 1))
+              version="${major}.${minor}.${next_patch}"
+              while git show-ref --tags --verify --quiet "refs/tags/${version}"; do
+                next_patch=$((next_patch + 1))
+                version="${major}.${minor}.${next_patch}"
+              done
+            fi
+
+            git tag "$version"
+            git push origin "refs/tags/${version}"
           fi
 
-          tag_author="$(git log -1 --format='%ae' "refs/tags/${latest_tag}^{commit}")"
-          if [[ "$tag_author" != "41898282+github-actions[bot]@users.noreply.github.com" ]]; then
-            echo "No changes in src/MudBlazor.FontIcons.MaterialSymbols/wwwroot/font/."
-            exit 0
-          fi
+          git push origin --delete "$HEAD_REF" 2>/dev/null || true
 
-          releases="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName')"
-          if grep -Fxq "$latest_tag" <<< "$releases"; then
-            echo "No changes in src/MudBlazor.FontIcons.MaterialSymbols/wwwroot/font/."
-            exit 0
-          fi
-
-          echo "::notice::Retrying unfinished publish/release for automated tag ${latest_tag}."
           names() { { grep -oE 'public const string [A-Za-z0-9_]+' || true; } | sed 's/public const string //' | sort -u; }
           dir=src/MudBlazor.FontIcons.MaterialSymbols
           removed="$(for f in Outlined Rounded Sharp; do
-            comm -23 <({ git show "refs/tags/${latest_tag}~1:${dir}/${f}.cs" 2>/dev/null || true; } | names) <(git show "refs/tags/${latest_tag}:${dir}/${f}.cs" | names)
+            comm -23 <({ git show "HEAD~1:${dir}/${f}.cs" 2>/dev/null || true; } | names) <(git show "HEAD:${dir}/${f}.cs" | names)
           done | sort -u | paste -sd ' ')"
-          echo "tag=${latest_tag}" >> "$GITHUB_OUTPUT"
+
+          echo "tag=${version}" >> "$GITHUB_OUTPUT"
           echo "removed=${removed}" >> "$GITHUB_OUTPUT"
 
   # A tag pushed with GITHUB_TOKEN never triggers release.yml's push event, so call it directly.
   publish:
-    needs: update
-    if: needs.update.outputs.tag != ''
+    needs: tag
+    if: needs.tag.outputs.tag != ''
     permissions:
       contents: read
       packages: write
       id-token: write
     uses: ./.github/workflows/release.yml
     with:
-      version: ${{ needs.update.outputs.tag }}
+      version: ${{ needs.tag.outputs.tag }}
     secrets:
       NUGET_USERNAME: ${{ secrets.NUGET_USERNAME }}
 
   github-release:
-    needs: [update, publish]
+    needs: [tag, publish]
+    if: needs.tag.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -171,8 +231,8 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.update.outputs.tag }}
-          REMOVED: ${{ needs.update.outputs.removed }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          REMOVED: ${{ needs.tag.outputs.removed }}
         shell: bash
         run: |
           releases="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName')"
@@ -188,11 +248,10 @@ jobs:
 
   notify-failure:
     name: notify-failure
-    needs: [update, publish, github-release]
+    needs: [propose, tag, publish, github-release]
     if: >-
       always() &&
-      github.ref == 'refs/heads/master' &&
-      (needs.update.result == 'failure' || needs.publish.result == 'failure' || needs.github-release.result == 'failure')
+      (needs.propose.result == 'failure' || needs.tag.result == 'failure' || needs.publish.result == 'failure' || needs.github-release.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,15 +261,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TAG: ${{ needs.update.outputs.tag }}
+          TAG: ${{ needs.tag.outputs.tag }}
         shell: bash
         run: |
           title="Automated Material Symbols update failed"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${title}\" in:title" --json number,title | jq -r --arg t "$title" 'first(.[] | select(.title == $t) | .number) // empty')"
 
-          body="The scheduled or dispatched Material Symbols update workflow failed: ${RUN_URL}"
+          body="The Material Symbols update workflow failed: ${RUN_URL}"
           if [[ -n "$TAG" ]]; then
-            body+=$'\n\n'"Tag \`${TAG}\` is already pushed. Once the underlying issue is resolved, re-run the failed jobs or dispatch \`update-material-symbols\` / \`release\`."
+            body+=$'\n\n'"Tag \`${TAG}\` is already pushed. Once the underlying issue is resolved, re-run the failed jobs or dispatch \`release\` with version \`${TAG}\`."
           fi
 
           if [[ -n "$existing" ]]; then
