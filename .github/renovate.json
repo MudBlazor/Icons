@@ -1,7 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "github>MudBlazor/Workflows//renovate/maintenance",
+    "github>MudBlazor/Workflows//renovate/tests"
   ],
   "ignoreDeps": [
     "dotnet-sdk"
@@ -19,42 +21,6 @@
         "major"
       ],
       "enabled": false
-    },
-    {
-      "groupName": "test dependencies",
-      "matchManagers": [
-        "nuget"
-      ],
-      "matchFileNames": [
-        "test/**"
-      ],
-      "matchUpdateTypes": [
-        "major",
-        "minor",
-        "patch",
-        "digest"
-      ],
-      "schedule": [
-        "monthly"
-      ],
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": true
-    },
-    {
-      "matchManagers": [
-        "github-actions"
-      ],
-      "matchUpdateTypes": [
-        "digest",
-        "major",
-        "patch",
-        "minor",
-        "pin"
-      ],
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": true
     }
   ]
 }
